@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  decodeEntities,
   getAccumulatedTransform,
   getComputedProp,
   getTextContent,
@@ -46,7 +47,96 @@ describe("svg-parser", () => {
     assert.equal(getComputedProp(textNode, "font-size", doc.cssRules), "11");
   });
 
+  it("matches descendants across nested groups and children only across one level", () => {
+    const doc = parseSvg(`
+      <svg>
+        <style>
+          text { fill: #111; }
+          g.axis
+            text { fill: #ddd; }
+          g.axis>text { font-size: 7px; }
+        </style>
+        <g class="layer axis">
+          <text>Direct</text>
+          <g><text>Nested</text></g>
+        </g>
+        <g><text>Unrelated</text></g>
+      </svg>`);
+    const textStyles = doc.allNodes.filter((node) => node.tag === "text").map((node) => [
+      getComputedProp(node, "fill", doc.cssRules),
+      getComputedProp(node, "font-size", doc.cssRules),
+    ]);
+
+    assert.deepEqual(textStyles, [["#ddd", "7px"], ["#ddd", undefined], ["#111", undefined]]);
+  });
+
+  it("matches mixed selector chains and honors specificity, source order, and inline styles", () => {
+    const doc = parseSvg(`
+      <svg>
+        <style>
+          #axis > g text { font-size: 8px; }
+          #axis g > text { font-size: 9px; }
+          .axis text { font-size: 7px; }
+          .axis + text { fill: #ddd; }
+        </style>
+        <g id="axis" class="axis">
+          <g><g><text>Nested</text></g></g>
+          <g><text style="font-size: 11px">Inline</text></g>
+        </g>
+        <text>Unrelated</text>
+      </svg>`);
+    const textNodes = doc.allNodes.filter((node) => node.tag === "text");
+
+    assert.deepEqual(
+      textNodes.map((node) => getComputedProp(node, "font-size", doc.cssRules)),
+      ["9px", "11px", undefined],
+    );
+    assert.equal(getComputedProp(textNodes[2], "fill", doc.cssRules), undefined);
+  });
+
+  it("uses the last declaration of each property across repeated selectors", () => {
+    const doc = parseSvg(`
+      <svg>
+        <style>
+          .scope .tick { fill: #333; font-size: 15px; }
+          .scope .value { fill: #555; font-size: 10px; }
+        </style>
+        <style>.scope .tick { fill: #ddd; }</style>
+        <g class="scope"><text class="tick value">Label</text></g>
+      </svg>`);
+    const textNode = doc.allNodes.find((node) => node.tag === "text");
+    assert.ok(textNode);
+
+    assert.equal(getComputedProp(textNode, "fill", doc.cssRules), "#ddd");
+    assert.equal(getComputedProp(textNode, "font-size", doc.cssRules), "10px");
+    assert.equal(getComputedProp(textNode, "fill", {
+      ".scope > text": { fill: "#abc" },
+    }), "#abc");
+  });
+
   it("throws on empty/non-SVG input", () => {
     assert.throws(() => parseSvg("plain text without tags"));
+  });
+
+  it("decodes decimal and hex numeric entities in labels and attributes", () => {
+    assert.equal(decodeEntities("&#36;42"), "$42");
+    assert.equal(decodeEntities("&#x24;42"), "$42");
+    assert.equal(decodeEntities("&#8212;"), "—");
+
+    const doc = parseSvg(
+      `<svg viewBox="0 0 200 100"><text x="5" y="15" aria-label="Cost &#36;42">&#36;42</text></svg>`,
+    );
+    const textNode = doc.allNodes.find((n) => n.tag === "text");
+    assert.ok(textNode);
+    assert.equal(getTextContent(textNode), "$42");
+    assert.equal(textNode.attrs["aria-label"], "Cost $42");
+  });
+
+  it("decodes &amp; last so escaped entities are not double-decoded", () => {
+    assert.equal(decodeEntities("&amp;lt;"), "&lt;");
+    assert.equal(decodeEntities("&amp;#36;42"), "&#36;42");
+    assert.equal(decodeEntities("&amp;#x24;42"), "&#x24;42");
+    assert.equal(decodeEntities("&amp;amp;"), "&amp;");
+    assert.equal(decodeEntities("A &amp; B &lt; C"), "A & B < C");
   });
 });
